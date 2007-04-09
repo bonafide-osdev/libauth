@@ -10,6 +10,6 @@ LIB_NAME = libauth
 INSTALL_LIBS = libauth.a
 
 # (auth/auth.h is in lib)
-CFLAGS += -I$(STAGING)/include
+CFLAGS += $(LIBC_CFLAGS)
 
 include $(BUILD_HELPERS)/Makefile.common
