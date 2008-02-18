@@ -3,6 +3,7 @@
 // is copyright 2006-2007 ScottNZ LTD, ALL RIGHTS RESERVED
 // this code is covered by the BGL (BFOS Global License)
 
+#include "stdio.h"
 #include "sys/os.h"
 #include "stdlib.h"
 #include "string.h"
@@ -32,6 +33,51 @@ bool auth_user_compare(user_t u1, user_t u2){
 	return (u1.uid == u2.uid);
 }
 
+// The clients that came while we waited for something else
+static auth_service_cap *kept;
+static size_t kept_count = 0;
+
+static void keep_client(const char *data){
+	auth_service_cap *t = realloc(kept, sizeof(auth_service_cap) * (kept_count + 1));
+	if(t == NULL){
+		printf("libauth: no memory for a client\n");
+		return;
+	}
+	kept = t;
+	memcpy(&kept[kept_count++], data, sizeof(auth_service_cap));
+}
+
+bool auth_kept_client(auth_service_cap *client){
+	if(kept_count == 0){
+		return false;
+	}
+	*client = kept[0]; // (in the order that they came)
+	memmove(kept, kept + 1, sizeof(auth_service_cap) * --kept_count);
+	return true;
+}
+
+// Anything that auth sends us
+union answer {
+	auth_packet header;
+	char user[sizeof(auth_packet) + sizeof(user_auth_t)];
+	char client[sizeof(auth_packet) + sizeof(auth_service_cap)];
+};
+
+// Wait for auth's answer. The size of it (0: it's gone wrong)
+static size_t wait_for(u32 type, union answer *a, cap_id *cap){
+	while(1){
+		cap_id from = auth_cap;
+		size_t s = ipc_recv(&from, a, sizeof(*a), cap, (cap != NULL) ? 1 : 0, true);
+		if(s == 0){
+			yield(); // (NPM's doesn't wait)
+		}else if(s == sizeof(a->client) && a->header.type == AUTH_SERVICE_CAP){
+			keep_client(a->header.data);
+		}else{
+			return (s >= sizeof(auth_packet) && a->header.type == type) ? s : 0;
+		}
+	}
+}
+
 cap_id auth_get_service(const char *name){
 	cap_id service = { CAP_ALL };
 	size_t length = strlen(name);
@@ -42,16 +88,33 @@ cap_id auth_get_service(const char *name){
 	ap->type = AUTH_GET_SERVICE;
 	ap->data_length = length;
 	memcpy(ap->data, name, length);
-	cap_id from = auth_cap;
-	if(ipc_reply(auth_cap, ap, sizeof(auth_packet) + length, NULL, 0)){
-		size_t s;
-		while((s = ipc_recv(&from, ap, sizeof(auth_packet), &service, 1, true)) == 0){
-			yield(); // (NPM's doesn't wait)
-		}
-		if(s != sizeof(auth_packet) || ap->type != AUTH_GET_SERVICE){
-			service.id = CAP_ALL;
-		}
+	union answer a;
+	if(ipc_reply(auth_cap, ap, sizeof(auth_packet) + length, NULL, 0)
+			&& wait_for(AUTH_GET_SERVICE, &a, &service) == 0){
+		service.id = CAP_ALL;
 	}
 	free(ap);
 	return service;
+}
+
+// Copy some text to a field that's ended by a 0. false: it doesn't fit
+static bool set_field(char *field, size_t size, const char *text){
+	if(strlen(text) >= size){
+		return false;
+	}
+	strcpy(field, text);
+	return true;
+}
+
+bool auth_become_user(const char *name, const char *pass){
+	union answer a;
+	memset(&a, 0, sizeof(a));
+	a.header.type = AUTH_BECOME_USER;
+	a.header.data_length = sizeof(user_auth_t);
+	user_auth_t *aau = (user_auth_t *)a.header.data;
+	bool ok = set_field(aau->name, sizeof(aau->name), name) && set_field(aau->secret, sizeof(aau->secret), pass)
+		&& ipc_reply(auth_cap, &a, sizeof(a.user), NULL, 0)
+		&& wait_for(AUTH_BECOME_USER, &a, NULL) == sizeof(a.user) && aau->success;
+	memset(&a, 0, sizeof(a)); // (it has their password)
+	return ok;
 }
