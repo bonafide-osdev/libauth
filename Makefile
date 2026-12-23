@@ -4,8 +4,9 @@ CLEAN = libauth.a
 
 all: libauth.a
 
-# (svn made a shared library too, but nothing can load those yet)
 LIB_NAME = libauth
+SHARED_LIB = libauth
+SHARED_DEPS = $(STAGING)/lib/libc.so
 
 INSTALL_LIBS = libauth.a
 
