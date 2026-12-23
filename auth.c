@@ -44,7 +44,11 @@ cap_id auth_get_service(const char *name){
 	memcpy(ap->data, name, length);
 	cap_id from = auth_cap;
 	if(ipc_reply(auth_cap, ap, sizeof(auth_packet) + length, NULL, 0)){
-		if(ipc_recv(&from, ap, sizeof(auth_packet), &service, 1, true) != sizeof(auth_packet) || ap->type != AUTH_GET_SERVICE){
+		size_t s;
+		while((s = ipc_recv(&from, ap, sizeof(auth_packet), &service, 1, true)) == 0){
+			yield(); // (NPM's doesn't wait)
+		}
+		if(s != sizeof(auth_packet) || ap->type != AUTH_GET_SERVICE){
 			service.id = CAP_ALL;
 		}
 	}
