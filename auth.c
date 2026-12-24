@@ -25,6 +25,10 @@ bool auth_init_connect(void){
 	return true;
 }
 
+void auth_use(cap_id cap){
+	auth_cap = cap;
+}
+
 cap_id auth_get_cap(void){
 	return auth_cap;
 }
