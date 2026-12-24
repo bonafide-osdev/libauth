@@ -8,6 +8,7 @@
 #include "stdlib.h"
 #include "string.h"
 #include "auth/auth.h"
+#include "extra/signals.h"
 
 static cap_id auth_cap;
 
@@ -20,7 +21,7 @@ bool auth_init_connect(void){
 	do{
 		from.id = CAP_ALL;
 		s = ipc_recv(&from, data, sizeof(data), NULL, 0, true); // (NPM's doesn't wait)
-	}while(s < sizeof(auth_packet) || ap->type != AUTH_ADD_SERV);
+	}while(__signal_message(from, data, s) || s < sizeof(auth_packet) || ap->type != AUTH_ADD_SERV);
 	auth_cap = from;
 	return true;
 }

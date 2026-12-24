@@ -3,16 +3,22 @@
 // is copyright 2006-2007 ScottNZ LTD, ALL RIGHTS RESERVED
 // this code is covered by the BGL (BFOS Global License)
 
+#include <errno.h>
 #include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
 
 #include "stdio.h"
 #include "stdlib.h"
 #include "string.h"
 #include "sys/os.h"
 #include "auth/auth.h"
+#include "extra/file_hooks.h"
 #include "extra/program_io.h"
 #include "extra/stdio_hooks.h"
 #include "loader/start.h"
+
+#include "internal.h"
 
 static cap_id loader_cap = { CAP_ALL };
 
@@ -20,60 +26,110 @@ cap_id program_loader(void){
 	return loader_cap;
 }
 
-static bool ask(u32 host, const char *name, size_t count, char *const arguments[], u32 user, bool connect){
+static size_t text_length(size_t count, const char *const text[]){
 	size_t length = 0;
 	for(size_t i = 0; i < count; i++){
-		length += strlen(arguments[i]) + 1;
+		length += strlen(text[i]) + 1;
 	}
-	loader_start *ls = (length <= LOADER_ARGUMENTS_MAX) ? calloc(1, sizeof(loader_start) + length) : NULL;
-	if(ls == NULL || strlen(name) >= sizeof(ls->name)){
+	return length;
+}
+
+static char *add_text(char *to, size_t count, const char *const text[]){
+	for(size_t i = 0; i < count; i++){
+		to = stpcpy(to, text[i]) + 1;
+	}
+	return to;
+}
+
+// 0, or why it can't be asked
+static int ask(const program_details *d, bool connect){
+	char directory[FILE_PATH_MAX];
+	const char *others[] = { (d->directory != NULL) ? d->directory : getcwd(directory, sizeof(directory)), d->files };
+	// (C has no way to say this without a cast, as main's can be changed)
+	const char *const *arguments = (const char *const *)d->arguments, *const *environment = (const char *const *)d->environment;
+	size_t variables = 0;
+	while(d->environment != NULL && d->environment[variables] != NULL){
+		variables++;
+	}
+	const size_t length = text_length(d->count, arguments) + text_length(variables, environment) + text_length(2, others);
+	if(length > LOADER_TEXT_MAX){
+		return E2BIG;
+	}
+	loader_start *ls = calloc(1, sizeof(loader_start) + length);
+	if(ls == NULL){
+		return ENOMEM;
+	}
+	if(strlen(d->name) >= sizeof(ls->name)){
 		free(ls);
-		return false;
+		return ENAMETOOLONG;
 	}
 	ls->type = LOADER_START;
 	ls->data_length = sizeof(loader_start) - sizeof(auth_packet) + length;
-	ls->user = user;
-	ls->host = host;
+	ls->user = d->user;
+	ls->host = d->host;
 	ls->connect = connect;
-	strcpy(ls->name, name);
-	ls->count = count;
+	strcpy(ls->name, d->name);
+	ls->count = d->count;
+	ls->variables = variables;
 	ls->length = length;
-	char *to = ls->arguments;
-	for(size_t i = 0; i < count; i++){
-		strcpy(to, arguments[i]);
-		to += strlen(to) + 1;
-	}
+	add_text(add_text(add_text(ls->text, d->count, arguments), variables, environment), 2, others);
 	if(loader_cap.id == CAP_ALL){
 		loader_cap = auth_get_service("loader");
 	}
 	bool ok = loader_cap.id != CAP_ALL && ipc_reply(loader_cap, ls, sizeof(loader_start) + length, NULL, 0);
 	free(ls);
-	return ok;
+	return ok ? 0 : EIO;
 }
 
 bool program_ask(const char *name, u32 user){
-	return ask(0, name, 0, NULL, user, false);
+	return ask(&(program_details){ .name = name, .user = user, .environment = environ, .files = "" }, false) == 0;
 }
 
-bool program_run_on(u32 host, const char *name, size_t count, char *const arguments[], u32 user, program *p){
-	if(!ask(host, name, count, arguments, user, p != NULL)){
+// (loader isn't in the same directory, so it needs the whole path. A name without a / could be one that it has)
+bool program_run_with(const program_details *asked, program *p){
+	char path[FILE_PATH_MAX];
+	program_details with_path = *asked;
+	const program_details *d = &with_path;
+	if(strchr(asked->name, '/') != NULL){
+		if(__libc_full_path(asked->name, path) != 0){
+			errno = ENAMETOOLONG;
+			return false;
+		}
+		with_path.name = path;
+	}
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER; // (so that each gets its own answer)
+	pthread_mutex_lock(&lock);
+	const int why = ask(d, p != NULL);
+	if(why != 0){
+		pthread_mutex_unlock(&lock);
+		errno = why;
 		return false;
 	}
 	loader_start ls;
-	cap_id from = loader_cap, got[2] = { { 0 }, { 0 } };
-	size_t size;
-	while((size = ipc_recv(&from, &ls, sizeof(ls), got, 2, true)) == 0){
-		yield(); // (NPM's doesn't wait)
-	}
+	cap_id from = loader_cap, got[3] = { { 0 }, { 0 }, { 0 } };
+	const size_t size = ipc_recv(&from, &ls, sizeof(ls), got, 3, true);
+	pthread_mutex_unlock(&lock);
 	bool ok = size == sizeof(ls) && ls.type == LOADER_START && ls.ok && (p == NULL || got[0].id != 0);
 	if(ok && p != NULL){
-		*p = (program){ .connection = got[0], .process = got[1] };
+		*p = (program){ .connection = got[0], .signals = got[1], .process = got[2], .pid = ls.pid };
+	}
+	if(!ok){
+		errno = ENOENT; // (or it isn't a program. loader prints what)
 	}
 	return ok;
+}
+
+bool program_run_on(u32 host, const char *name, size_t count, char *const arguments[], u32 user, program *p){
+	return program_run_with(&(program_details){ name, host, user, count, arguments, environ, "", NULL }, p);
 }
 
 bool program_run(const char *name, size_t count, char *const arguments[], u32 user, program *p){
 	return program_run_on(0, name, count, arguments, user, p);
+}
+
+bool send_signal(const program *p, int signal){
+	program_signal m = { PROGRAM_SIGNAL, sizeof(m) - sizeof(auth_packet), signal };
+	return p->signals.id != 0 && ipc_reply(p->signals, &m, sizeof(m), NULL, 0);
 }
 
 bool program_start(const char *name, u32 user){
@@ -84,10 +140,11 @@ bool program_start(const char *name, u32 user){
 // the program gets it when it asks
 struct typed {
 	pthread_mutex_t lock; // (for the rest)
-	cap_id process;
+	const program *program;
 	char chars[256];
 	size_t length;
-	bool stopped; // it was Ctrl-C
+	int stopped; // how many times it was Ctrl-C
+	int seen; // (next_char's) how many of those it knows of
 	bool over; // the program has ended
 };
 
@@ -104,9 +161,11 @@ static void *watch_keys(void *param){
 		over = t->over;
 		const bool got = !over && t->length < sizeof(t->chars) && __libc_try_read(&c, 1) == 1;
 		if(got && c == CTRL_C){
-			t->stopped = true;
 			t->length = 0; // (it was for the program)
-			process_destroy(t->process);
+			// (the second time it hasn't got a choice)
+			if(t->stopped++ > 0 || !send_signal(t->program, SIGINT)){
+				process_destroy(t->program->process);
+			}
 		}else if(got){
 			t->chars[t->length++] = c;
 		}
@@ -123,13 +182,15 @@ static int next_char(struct typed *t){
 	while(t != NULL){
 		int c = EOF;
 		pthread_mutex_lock(&t->lock);
-		const bool stopped = t->stopped;
-		if(!stopped && t->length > 0){
+		if(t->length > 0){
 			c = (unsigned char)t->chars[0];
 			memmove(t->chars, t->chars + 1, --t->length);
 		}
+		const int stopped = t->stopped;
 		pthread_mutex_unlock(&t->lock);
-		if(stopped || c != EOF){
+		// (what was being typed is gone. If it does something about SIGINT it can ask for another line)
+		if(c != EOF || stopped != t->seen){
+			t->seen = stopped;
 			return c;
 		}
 		thread_sleep(TURN);
@@ -176,12 +237,15 @@ static int talk(cap_id cap, struct typed *t){
 			return PROGRAM_CRASHED; // (it's gone)
 		}
 		if(m.io.type == PROGRAM_ENDED){
-			return m.io.status;
+			return (m.io.length == 0) ? m.io.status : (m.io.length == SIGINT && t != NULL && t->stopped > 0) ? PROGRAM_STOPPED : PROGRAM_SIGNALLED((int)m.io.length);
 		}
 		size_t data = 0;
+		int status = 0;
 		if(m.io.type == PROGRAM_WRITE && m.io.length <= size - sizeof(m.io)){
 			fwrite(m.io.data, 1, m.io.length, stdout);
 			fflush(stdout);
+		}else if(m.io.type == PROGRAM_SEEK || m.io.type == PROGRAM_CLOSE){
+			status = (m.io.type == PROGRAM_SEEK) ? -ESPIPE : 0;
 			m.io.length = 0;
 		}else if(m.io.type == PROGRAM_READ){
 			if(used == length){
@@ -195,14 +259,25 @@ static int talk(cap_id cap, struct typed *t){
 		}else{
 			return PROGRAM_CRASHED;
 		}
+		m.io.status = status;
 		m.io.data_length = sizeof(m.io) - sizeof(auth_packet) + data;
 		// (if it's gone, the next ipc_recv says so)
 		ipc_reply(cap, &m, sizeof(m.io) + data, NULL, 0);
 	}
 }
 
+void forget_program(program *p){
+	cap_destroy(p->connection);
+	if(p->signals.id != 0){
+		cap_destroy(p->signals);
+	}
+	if(p->process.id != 0){
+		cap_destroy(p->process);
+	}
+}
+
 int program_wait(program *p){
-	struct typed t = { .lock = PTHREAD_MUTEX_INITIALIZER, .process = p->process };
+	struct typed t = { .lock = PTHREAD_MUTEX_INITIALIZER, .program = p };
 	pthread_t watcher;
 	const bool watch = p->process.id != 0 && __libc_try_read(NULL, 0) != -1 && pthread_create(&watcher, NULL, watch_keys, &t) == 0;
 	int status = talk(p->connection, watch ? &t : NULL);
@@ -214,12 +289,9 @@ int program_wait(program *p){
 		__libc_unread(t.chars, t.length); // (it's for whatever's next)
 		if(t.stopped){
 			printf("^C\n");
-			status = PROGRAM_STOPPED;
+			status = (status == PROGRAM_CRASHED) ? PROGRAM_STOPPED : status;
 		}
 	}
-	cap_destroy(p->connection);
-	if(p->process.id != 0){
-		cap_destroy(p->process);
-	}
+	forget_program(p);
 	return status;
 }
