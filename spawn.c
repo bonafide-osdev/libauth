@@ -313,7 +313,26 @@ static int spawn(pid_t *pid, const char *path, const char *directory, child_file
 	return result;
 }
 
-// search: it's looked for in PATH, if there's no / in its name. (Ours end in .bin, which doesn't have to be there)
+// (ours end in .bin, which doesn't have to be there)
+bool find_program(const char *directory, const char *name, char path[FILE_PATH_MAX]){
+	const char *where = getenv("PATH");
+	for(const char *next = (where != NULL) ? where : PROGRAMS; next != NULL;){
+		const char *end = strchrnul(next, ':');
+		for(int i = 0; i < 2; i++){
+			char whole[FILE_PATH_MAX];
+			struct stat s;
+			const int length = snprintf(whole, sizeof(whole), "%.*s/%s%s", (int)(end - next), next, name, i ? ".bin" : "");
+			if(length < (int)sizeof(whole) && __libc_full_path_from(directory, whole, path) == 0
+			   && stat(path, &s) == 0 && S_ISREG(s.st_mode)){
+				return true;
+			}
+		}
+		next = (*end == ':') ? end + 1 : NULL;
+	}
+	return false;
+}
+
+// search: it's looked for in PATH, if there's no / in its name
 static int spawn_from(pid_t *pid, const char *name, bool search, const posix_spawn_file_actions_t *actions, char *const argv[], char *const envp[]){
 	char directory[FILE_PATH_MAX], path[FILE_PATH_MAX];
 	child_files *files = __child_files_copy();
@@ -328,21 +347,7 @@ static int spawn_from(pid_t *pid, const char *name, bool search, const posix_spa
 			result = spawn(pid, path, directory, files, argv, envp);
 		}
 	}else if(result == 0){
-		const char *where = getenv("PATH");
-		result = ENOENT;
-		for(const char *next = (where != NULL) ? where : PROGRAMS; next != NULL && result == ENOENT;){
-			const char *end = strchrnul(next, ':');
-			for(int i = 0; i < 2 && result == ENOENT; i++){
-				char whole[FILE_PATH_MAX];
-				struct stat s;
-				const int length = snprintf(whole, sizeof(whole), "%.*s/%s%s", (int)(end - next), next, name, i ? ".bin" : "");
-				if(length < (int)sizeof(whole) && __libc_full_path_from(directory, whole, path) == 0
-				   && stat(path, &s) == 0 && S_ISREG(s.st_mode)){
-					result = spawn(pid, path, directory, files, argv, envp);
-				}
-			}
-			next = (*end == ':') ? end + 1 : NULL;
-		}
+		result = find_program(directory, name, path) ? spawn(pid, path, directory, files, argv, envp) : ENOENT;
 	}
 	if(result != 0){
 		__child_files_free(files);
@@ -364,6 +369,25 @@ int posix_spawnp(pid_t *restrict pid, const char *restrict name, const posix_spa
 
 // ---- Waiting for one ----
 
+#define FIRST_PRETEND 0x40000000 // (loader's start from 1)
+
+pid_t add_ended_child(int status){
+	static int count = 0;
+	struct child *c = calloc(1, sizeof(*c));
+	if(c == NULL){
+		return -1;
+	}
+	c->ended = true;
+	c->status = status;
+	pthread_mutex_lock(&lock);
+	const pid_t pid = FIRST_PRETEND + count++;
+	c->program.pid = pid;
+	c->next = children;
+	children = c;
+	pthread_mutex_unlock(&lock);
+	return pid;
+}
+
 pid_t waitpid(pid_t pid, int *status, int options){
 	pthread_mutex_lock(&lock);
 	while(1){
@@ -381,7 +405,9 @@ pid_t waitpid(pid_t pid, int *status, int options){
 				if(status != NULL){
 					*status = c->status;
 				}
-				forget_program(&c->program);
+				if(c->program.connection.id != 0){ // (vfork's can be pretend ones)
+					forget_program(&c->program);
+				}
 				free(c);
 				return was;
 			}

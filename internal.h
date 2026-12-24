@@ -6,6 +6,7 @@
 #ifndef auth_internal_h
 #define auth_internal_h
 
+#include "extra/file_hooks.h"
 #include "extra/signals.h"
 #include "loader/start.h"
 
@@ -13,5 +14,9 @@
 bool send_signal(const program *p, int signal);
 // Destroy its caps
 void forget_program(program *p);
+// Look for one in PATH, from this directory
+bool find_program(const char *directory, const char *name, char path[FILE_PATH_MAX]);
+// (for vfork) One that waitpid finds, but that never was a process. (-1: there's no memory)
+pid_t add_ended_child(int status);
 
 #endif

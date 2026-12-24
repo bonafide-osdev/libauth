@@ -4,6 +4,7 @@
 // this code is covered by the BGL (BFOS Global License)
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <unistd.h>
@@ -85,8 +86,65 @@ bool program_ask(const char *name, u32 user){
 	return ask(&(program_details){ .name = name, .user = user, .environment = environ, .files = "" }, false) == 0;
 }
 
+// ---- Scripts ----
+
+struct script {
+	char line[256]; // its first one (what fits)
+	char path[FILE_PATH_MAX], runs_it[FILE_PATH_MAX];
+	char **arguments;
+};
+
+// What runs a script is on its first line, after #!, and can have one argument: then the script's own path and
+// arguments are after that. Change d to that, if it's one. Returns 0 or one of errno's
+static int find_script(struct script *s, program_details *d){
+	const int fd = open(d->name, O_RDONLY);
+	s->arguments = NULL;
+	if(fd < 0){ // (loader can say why)
+		return 0;
+	}
+	const ssize_t got = read(fd, s->line, sizeof(s->line) - 1);
+	close(fd);
+	if(got < 3 || s->line[0] != '#' || s->line[1] != '!'){
+		return 0;
+	}
+	s->line[got] = '\0';
+	s->line[strcspn(s->line, "\r\n")] = '\0';
+	char *name = s->line + 2 + strspn(s->line + 2, " \t"), *end = name + strcspn(name, " \t");
+	char *argument = end + strspn(end, " \t");
+	*end = '\0';
+	for(char *last = argument + strlen(argument); last > argument && (last[-1] == ' ' || last[-1] == '\t');){
+		*--last = '\0';
+	}
+	// (they say where it is on another system, such as /bin/sh. Here it's in PATH)
+	const char *last = strrchr(name, '/');
+	if(__libc_full_path(name, s->runs_it) != 0 || access(s->runs_it, F_OK) != 0){
+		if(!find_program("/", (last != NULL) ? last + 1 : name, s->runs_it)){
+			return ENOENT;
+		}
+	}
+	s->arguments = calloc(d->count + 3, sizeof(*s->arguments));
+	if(s->arguments == NULL){
+		return ENOMEM;
+	}
+	size_t count = 0;
+	s->arguments[count++] = name;
+	if(*argument != '\0'){
+		s->arguments[count++] = argument;
+	}
+	s->arguments[count++] = strcpy(s->path, d->name);
+	for(size_t i = 1; i < d->count; i++){
+		s->arguments[count++] = d->arguments[i];
+	}
+	d->name = s->runs_it;
+	d->arguments = s->arguments;
+	d->count = count;
+	return 0;
+}
+
 // (loader isn't in the same directory, so it needs the whole path. A name without a / could be one that it has)
 bool program_run_with(const program_details *asked, program *p){
+	struct script script = { .arguments = NULL };
+	int why = 0;
 	char path[FILE_PATH_MAX];
 	program_details with_path = *asked;
 	const program_details *d = &with_path;
@@ -96,10 +154,14 @@ bool program_run_with(const program_details *asked, program *p){
 			return false;
 		}
 		with_path.name = path;
+		why = find_script(&script, &with_path);
 	}
 	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER; // (so that each gets its own answer)
 	pthread_mutex_lock(&lock);
-	const int why = ask(d, p != NULL);
+	if(why == 0){
+		why = ask(d, p != NULL);
+	}
+	free(script.arguments);
 	if(why != 0){
 		pthread_mutex_unlock(&lock);
 		errno = why;
