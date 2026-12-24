@@ -64,6 +64,7 @@ bool auth_kept_client(auth_service_cap *client){
 union answer {
 	auth_packet header;
 	char user[sizeof(auth_packet) + sizeof(user_auth_t)];
+	char mount[sizeof(auth_packet) + sizeof(auth_get_mount_t)];
 	char client[sizeof(auth_packet) + sizeof(auth_service_cap)];
 };
 
@@ -121,4 +122,19 @@ bool auth_become_user(const char *name, const char *pass){
 		&& wait_for(AUTH_BECOME_USER, &a, NULL) == sizeof(a.user) && aau->success;
 	memset(&a, 0, sizeof(a)); // (it has their password)
 	return ok;
+}
+
+bool auth_get_mount(u32 user, u32 index, auth_get_mount_t *mount){
+	union answer a;
+	memset(&a, 0, sizeof(a));
+	a.header.type = AUTH_GET_MOUNT;
+	a.header.data_length = sizeof(auth_get_mount_t);
+	auth_get_mount_t *agm = (auth_get_mount_t *)a.header.data;
+	agm->user = user;
+	agm->index = index;
+	if(!ipc_reply(auth_cap, &a, sizeof(a.mount), NULL, 0) || wait_for(AUTH_GET_MOUNT, &a, NULL) != sizeof(a.mount)){
+		return false;
+	}
+	memcpy(mount, agm, sizeof(*mount));
+	return mount->permissions != 0;
 }
