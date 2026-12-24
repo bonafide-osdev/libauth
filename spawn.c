@@ -27,7 +27,7 @@
 
 #include "internal.h"
 
-#define PROGRAMS "/bfos/progs" // where they are if there's no PATH
+#define PROGRAMS "/bfos/progs:/tools/bin" // where they are if there's no PATH
 #define STACK 0x10000
 
 struct child {

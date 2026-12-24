@@ -1,5 +1,5 @@
 # libauth: what programs that deal with auth need
-C_CODE = auth.c start.c spawn.c
+C_CODE = auth.c start.c spawn.c shell.c
 CLEAN = libauth.a
 
 all: libauth.a
