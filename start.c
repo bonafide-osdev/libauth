@@ -20,7 +20,7 @@ cap_id program_loader(void){
 	return loader_cap;
 }
 
-static bool ask(const char *name, size_t count, char *const arguments[], u32 user, bool connect){
+static bool ask(u32 host, const char *name, size_t count, char *const arguments[], u32 user, bool connect){
 	size_t length = 0;
 	for(size_t i = 0; i < count; i++){
 		length += strlen(arguments[i]) + 1;
@@ -33,6 +33,7 @@ static bool ask(const char *name, size_t count, char *const arguments[], u32 use
 	ls->type = LOADER_START;
 	ls->data_length = sizeof(loader_start) - sizeof(auth_packet) + length;
 	ls->user = user;
+	ls->host = host;
 	ls->connect = connect;
 	strcpy(ls->name, name);
 	ls->count = count;
@@ -51,11 +52,11 @@ static bool ask(const char *name, size_t count, char *const arguments[], u32 use
 }
 
 bool program_ask(const char *name, u32 user){
-	return ask(name, 0, NULL, user, false);
+	return ask(0, name, 0, NULL, user, false);
 }
 
-bool program_run(const char *name, size_t count, char *const arguments[], u32 user, program *p){
-	if(!ask(name, count, arguments, user, p != NULL)){
+bool program_run_on(u32 host, const char *name, size_t count, char *const arguments[], u32 user, program *p){
+	if(!ask(host, name, count, arguments, user, p != NULL)){
 		return false;
 	}
 	loader_start ls;
@@ -69,6 +70,10 @@ bool program_run(const char *name, size_t count, char *const arguments[], u32 us
 		*p = (program){ .connection = got[0], .process = got[1] };
 	}
 	return ok;
+}
+
+bool program_run(const char *name, size_t count, char *const arguments[], u32 user, program *p){
+	return program_run_on(0, name, count, arguments, user, p);
 }
 
 bool program_start(const char *name, u32 user){
