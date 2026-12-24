@@ -1,5 +1,5 @@
 # libauth: what programs that deal with auth need
-C_CODE = auth.c
+C_CODE = auth.c start.c
 CLEAN = libauth.a
 
 all: libauth.a
@@ -10,7 +10,7 @@ SHARED_DEPS = $(STAGING)/lib/libc.so
 
 INSTALL_LIBS = libauth.a
 
-# (auth/auth.h is in lib)
+# (auth/auth.h and loader/start.h are in lib)
 CFLAGS += $(LIBC_CFLAGS)
 
 include $(BUILD_HELPERS)/Makefile.common
