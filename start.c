@@ -68,7 +68,8 @@ static int ask(const program_details *d, bool connect){
 	ls->data_length = sizeof(loader_start) - sizeof(auth_packet) + length;
 	ls->user = d->user;
 	ls->host = d->host;
-	ls->connect = connect;
+	ls->connect = connect && !d->apart;
+	ls->process = connect && d->apart;
 	strcpy(ls->name, d->name);
 	ls->count = d->count;
 	ls->variables = variables;
@@ -173,7 +174,8 @@ bool program_run_with(const program_details *asked, program *p){
 	pthread_mutex_unlock(&lock);
 	bool ok = size == sizeof(ls) && ls.type == LOADER_START && ls.ok && (p == NULL || got[0].id != 0);
 	if(ok && p != NULL){
-		*p = (program){ .connection = got[0], .signals = got[1], .process = got[2], .pid = ls.pid };
+		*p = asked->apart ? (program){ .process = got[0], .pid = ls.pid }
+			: (program){ .connection = got[0], .signals = got[1], .process = got[2], .pid = ls.pid };
 	}
 	if(!ok){
 		errno = ENOENT; // (or it isn't a program. loader prints what)
@@ -182,7 +184,7 @@ bool program_run_with(const program_details *asked, program *p){
 }
 
 bool program_run_on(u32 host, const char *name, size_t count, char *const arguments[], u32 user, program *p){
-	return program_run_with(&(program_details){ name, host, user, count, arguments, environ, "", NULL }, p);
+	return program_run_with(&(program_details){ name, host, user, count, arguments, environ, "", NULL, false }, p);
 }
 
 bool program_run(const char *name, size_t count, char *const arguments[], u32 user, program *p){
