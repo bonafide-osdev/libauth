@@ -42,8 +42,27 @@ static char *add_text(char *to, size_t count, const char *const text[]){
 	return to;
 }
 
-// 0, or why it can't be asked
-static int ask(const program_details *d, bool connect){
+// Send all of the text but the last part, which goes with LOADER_START. Returns how much that was, or 0 if
+// it went wrong
+static size_t send_more(const char *text, size_t length){
+	loader_more *lm = calloc(1, sizeof(loader_more) + LOADER_TEXT_MAX);
+	size_t sent = 0;
+	bool ok = (lm != NULL);
+	while(ok && length - sent > LOADER_TEXT_MAX){
+		cap_id from = loader_cap;
+		lm->type = LOADER_MORE;
+		lm->data_length = sizeof(loader_more) - sizeof(auth_packet) + LOADER_TEXT_MAX;
+		memcpy(lm->text, text + sent, LOADER_TEXT_MAX);
+		ok = ipc_reply(loader_cap, lm, sizeof(loader_more) + LOADER_TEXT_MAX, NULL, 0)
+			&& ipc_recv(&from, lm, sizeof(loader_more), NULL, 0, true) == sizeof(loader_more) && lm->type == LOADER_MORE && lm->ok;
+		sent += LOADER_TEXT_MAX;
+	}
+	free(lm);
+	return ok ? sent : 0;
+}
+
+// 0, or why it can't be asked. wait: this can wait for loader's answers to LOADER_MORE
+static int ask(const program_details *d, bool connect, bool wait){
 	char directory[FILE_PATH_MAX];
 	const char *others[] = { (d->directory != NULL) ? d->directory : getcwd(directory, sizeof(directory)), d->files };
 	// (C has no way to say this without a cast, as main's can be changed)
@@ -53,7 +72,7 @@ static int ask(const program_details *d, bool connect){
 		variables++;
 	}
 	const size_t length = text_length(d->count, arguments) + text_length(variables, environment) + text_length(2, others);
-	if(length > LOADER_TEXT_MAX){
+	if(length > (wait ? LOADER_TEXT_ALL : LOADER_TEXT_MAX)){
 		return E2BIG;
 	}
 	loader_start *ls = calloc(1, sizeof(loader_start) + length);
@@ -65,25 +84,32 @@ static int ask(const program_details *d, bool connect){
 		return ENAMETOOLONG;
 	}
 	ls->type = LOADER_START;
-	ls->data_length = sizeof(loader_start) - sizeof(auth_packet) + length;
 	ls->user = d->user;
 	ls->host = d->host;
 	ls->connect = connect;
 	strcpy(ls->name, d->name);
 	ls->count = d->count;
 	ls->variables = variables;
-	ls->length = length;
 	add_text(add_text(add_text(ls->text, d->count, arguments), variables, environment), 2, others);
 	if(loader_cap.id == CAP_ALL){
 		loader_cap = auth_get_service("loader");
 	}
-	bool ok = loader_cap.id != CAP_ALL && ipc_reply(loader_cap, ls, sizeof(loader_start) + length, NULL, 0);
+	bool ok = loader_cap.id != CAP_ALL;
+	size_t sent = 0;
+	if(ok && length > LOADER_TEXT_MAX){
+		sent = send_more(ls->text, length);
+		ok = (sent != 0);
+		memmove(ls->text, ls->text + sent, length - sent);
+	}
+	ls->length = length - sent;
+	ls->data_length = sizeof(loader_start) - sizeof(auth_packet) + ls->length;
+	ok = ok && ipc_reply(loader_cap, ls, sizeof(loader_start) + ls->length, NULL, 0);
 	free(ls);
 	return ok ? 0 : EIO;
 }
 
 bool program_ask(const char *name, u32 user){
-	return ask(&(program_details){ .name = name, .user = user, .environment = environ, .files = "" }, false) == 0;
+	return ask(&(program_details){ .name = name, .user = user, .environment = environ, .files = "" }, false, false) == 0;
 }
 
 // ---- Scripts ----
@@ -159,7 +185,7 @@ bool program_run_with(const program_details *asked, program *p){
 	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER; // (so that each gets its own answer)
 	pthread_mutex_lock(&lock);
 	if(why == 0){
-		why = ask(d, p != NULL);
+		why = ask(d, p != NULL, true);
 	}
 	free(script.arguments);
 	if(why != 0){
