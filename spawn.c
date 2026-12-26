@@ -343,6 +343,12 @@ static int spawn_from(pid_t *pid, const char *name, bool search, const posix_spa
 	int result = do_actions((actions != NULL) ? *actions : NULL, files, directory);
 	if(result == 0 && (!search || strchr(name, '/') != NULL)){
 		result = -__libc_full_path_from(directory, name, path);
+		// (where they are on another system, such as /bin/sh. Here it's in PATH: see find_script)
+		if(result == 0 && (strncmp(path, "/bin/", 5) == 0 || strncmp(path, "/usr/bin/", 9) == 0) && access(path, F_OK) != 0){
+			char last[FILE_PATH_MAX]; // (path is changed while it's looked for)
+			strcpy(last, strrchr(path, '/') + 1);
+			result = find_program(directory, last, path) ? 0 : ENOENT;
+		}
 		if(result == 0){
 			result = spawn(pid, path, directory, files, argv, envp);
 		}
