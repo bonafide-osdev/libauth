@@ -50,7 +50,9 @@ static void serve(struct child *c, program_io *m, size_t size){
 	size_t data = 0;
 	int got = -EINVAL;
 	program_seek s;
-	if(m->type == PROGRAM_WRITE && m->length <= size - sizeof(*m)){
+	if(m->type == PROGRAM_REPLACED){
+		got = 0; // (look_after has done it)
+	}else if(m->type == PROGRAM_WRITE && m->length <= size - sizeof(*m)){
 		got = __child_files_write(c->files, m->status, m->data, m->length);
 	}else if(m->type == PROGRAM_READ){
 		got = __child_files_read(c->files, m->status, m->data, (m->length < PROGRAM_IO_MAX) ? m->length : PROGRAM_IO_MAX);
@@ -70,6 +72,18 @@ static void serve(struct child *c, program_io *m, size_t size){
 	ipc_reply(c->program.connection, m, sizeof(*m) + data, NULL, 0); // (if it's gone, ipc_recv says so)
 }
 
+// Another process has taken its place
+static void replaced(struct child *c, cap_id process){
+	pthread_mutex_lock(&lock);
+	const cap_id old = c->program.process;
+	c->program.process = process;
+	if(c->killed){ // (it was already on its way)
+		process_destroy(process);
+	}
+	pthread_mutex_unlock(&lock);
+	cap_destroy(old);
+}
+
 static void *look_after(void *param){
 	struct child *c = param;
 	union {
@@ -78,8 +92,13 @@ static void *look_after(void *param){
 	} m;
 	int status = -1; // (it hasn't said)
 	while(status == -1){
-		cap_id from = c->program.connection;
-		const size_t size = ipc_recv(&from, &m, sizeof(m), NULL, 0, true);
+		cap_id from = c->program.connection, with = { 0 };
+		const size_t size = ipc_recv(&from, &m, sizeof(m), &with, 1, true);
+		if(with.id != 0 && size >= sizeof(m.io) && m.io.type == PROGRAM_REPLACED){
+			replaced(c, with);
+		}else if(with.id != 0){
+			cap_destroy(with); // (nothing else has one)
+		}
 		if(size < sizeof(m.io)){
 			break;
 		}
@@ -332,7 +351,22 @@ bool find_program(const char *directory, const char *name, char path[FILE_PATH_M
 	return false;
 }
 
-// search: it's looked for in PATH, if there's no / in its name
+// Where is it, from this directory ? search: it's looked for in PATH, if there's no / in its name. Returns 0 or one of
+// errno's
+static int locate(const char *directory, const char *name, bool search, char path[FILE_PATH_MAX]){
+	if(search && strchr(name, '/') == NULL){
+		return find_program(directory, name, path) ? 0 : ENOENT;
+	}
+	int result = -__libc_full_path_from(directory, name, path);
+	// (where they are on another system, such as /bin/sh. Here it's in PATH: see find_script)
+	if(result == 0 && (strncmp(path, "/bin/", 5) == 0 || strncmp(path, "/usr/bin/", 9) == 0) && access(path, F_OK) != 0){
+		char last[FILE_PATH_MAX]; // (path is changed while it's looked for)
+		strcpy(last, strrchr(path, '/') + 1);
+		result = find_program(directory, last, path) ? 0 : ENOENT;
+	}
+	return result;
+}
+
 static int spawn_from(pid_t *pid, const char *name, bool search, const posix_spawn_file_actions_t *actions, char *const argv[], char *const envp[]){
 	char directory[FILE_PATH_MAX], path[FILE_PATH_MAX];
 	child_files *files = __child_files_copy();
@@ -341,19 +375,11 @@ static int spawn_from(pid_t *pid, const char *name, bool search, const posix_spa
 	}
 	getcwd(directory, sizeof(directory));
 	int result = do_actions((actions != NULL) ? *actions : NULL, files, directory);
-	if(result == 0 && (!search || strchr(name, '/') != NULL)){
-		result = -__libc_full_path_from(directory, name, path);
-		// (where they are on another system, such as /bin/sh. Here it's in PATH: see find_script)
-		if(result == 0 && (strncmp(path, "/bin/", 5) == 0 || strncmp(path, "/usr/bin/", 9) == 0) && access(path, F_OK) != 0){
-			char last[FILE_PATH_MAX]; // (path is changed while it's looked for)
-			strcpy(last, strrchr(path, '/') + 1);
-			result = find_program(directory, last, path) ? 0 : ENOENT;
-		}
-		if(result == 0){
-			result = spawn(pid, path, directory, files, argv, envp);
-		}
-	}else if(result == 0){
-		result = find_program(directory, name, path) ? spawn(pid, path, directory, files, argv, envp) : ENOENT;
+	if(result == 0){
+		result = locate(directory, name, search, path);
+	}
+	if(result == 0){
+		result = spawn(pid, path, directory, files, argv, envp);
 	}
 	if(result != 0){
 		__child_files_free(files);
@@ -371,6 +397,38 @@ int posix_spawnp(pid_t *restrict pid, const char *restrict name, const posix_spa
 	char *const argv[], char *const envp[]){
 	(void)attr;
 	return spawn_from(pid, name, true, actions, argv, (envp != NULL) ? envp : environ);
+}
+
+// ---- exec ----
+
+int replace_this(const char *name, bool search, char *const argv[], char *const envp[]){
+	char directory[FILE_PATH_MAX], path[FILE_PATH_MAX];
+	bool any = false; // (they're this process's: they'd end with it)
+	pthread_mutex_lock(&lock);
+	for(const struct child *c = children; c != NULL; c = c->next){
+		any |= !c->ended;
+	}
+	pthread_mutex_unlock(&lock);
+	if(any || !__program_can_be_replaced()){
+		return -1;
+	}
+	getcwd(directory, sizeof(directory));
+	const int result = locate(directory, name, search, path);
+	if(result != 0){
+		return result;
+	}
+	program p;
+	program_details d = { .name = path, .arguments = argv, .environment = envp, .files = "", .directory = directory, .replaces = true };
+	while(argv[d.count] != NULL){
+		d.count++;
+	}
+	if(!program_run_with(&d, &p)){
+		return errno;
+	}
+	__program_replace(p.connection, p.process);
+	process_destroy(p.process); // (it's still waiting)
+	forget_program(&p);
+	return -1;
 }
 
 // ---- Waiting for one ----

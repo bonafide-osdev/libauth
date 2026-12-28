@@ -88,6 +88,8 @@ static int ask(const program_details *d, bool connect, bool wait){
 	ls->host = d->host;
 	ls->connect = connect && !d->apart;
 	ls->process = connect && d->apart;
+	ls->replaces = d->replaces;
+	ls->pid = d->replaces ? getpid() : 0;
 	strcpy(ls->name, d->name);
 	ls->count = d->count;
 	ls->variables = variables;
@@ -210,7 +212,7 @@ bool program_run_with(const program_details *asked, program *p){
 }
 
 bool program_run_on(u32 host, const char *name, size_t count, char *const arguments[], u32 user, program *p){
-	return program_run_with(&(program_details){ name, host, user, count, arguments, environ, "", NULL, false }, p);
+	return program_run_with(&(program_details){ name, host, user, count, arguments, environ, "", NULL, false, false }, p);
 }
 
 bool program_run(const char *name, size_t count, char *const arguments[], u32 user, program *p){
@@ -230,7 +232,8 @@ bool program_start(const char *name, u32 user){
 // the program gets it when it asks
 struct typed {
 	pthread_mutex_t lock; // (for the rest)
-	const program *program;
+	program *program;
+	bool ended; // it was process_destroy
 	char chars[256];
 	size_t length;
 	int stopped; // how many times it was Ctrl-C
@@ -255,6 +258,7 @@ static void *watch_keys(void *param){
 			// (the second time it hasn't got a choice)
 			if(t->stopped++ > 0 || !send_signal(t->program, SIGINT)){
 				process_destroy(t->program->process);
+				t->ended = true;
 			}
 		}else if(got){
 			t->chars[t->length++] = c;
@@ -312,8 +316,27 @@ static size_t read_line(struct typed *t, char *line, size_t max){
 	return length;
 }
 
+// Another process has taken its place
+static void replaced(program *p, struct typed *t, cap_id process){
+	if(t != NULL){
+		pthread_mutex_lock(&t->lock);
+	}
+	const cap_id old = p->process;
+	p->process = process;
+	if(t != NULL){
+		if(t->ended){ // (it was already on its way)
+			process_destroy(process);
+		}
+		pthread_mutex_unlock(&t->lock);
+	}
+	if(old.id != 0){
+		cap_destroy(old);
+	}
+}
+
 // Do what it asks until it's over. Returns its status
-static int talk(cap_id cap, struct typed *t){
+static int talk(program *p, struct typed *t){
+	const cap_id cap = p->connection;
 	union {
 		program_io io;
 		char space[sizeof(program_io) + PROGRAM_IO_MAX];
@@ -321,8 +344,8 @@ static int talk(cap_id cap, struct typed *t){
 	char line[256];
 	size_t length = 0, used = 0; // (of line)
 	while(1){
-		cap_id from = cap;
-		const size_t size = ipc_recv(&from, &m, sizeof(m), NULL, 0, true);
+		cap_id from = cap, with = { 0 };
+		const size_t size = ipc_recv(&from, &m, sizeof(m), &with, 1, true);
 		if(size < sizeof(m.io)){
 			return PROGRAM_CRASHED; // (it's gone)
 		}
@@ -331,10 +354,15 @@ static int talk(cap_id cap, struct typed *t){
 		}
 		size_t data = 0;
 		int status = 0;
+		if(m.io.type == PROGRAM_REPLACED && with.id != 0){
+			replaced(p, t, with);
+		}else if(with.id != 0){
+			cap_destroy(with); // (nothing else has one)
+		}
 		if(m.io.type == PROGRAM_WRITE && m.io.length <= size - sizeof(m.io)){
 			fwrite(m.io.data, 1, m.io.length, stdout);
 			fflush(stdout);
-		}else if(m.io.type == PROGRAM_SEEK || m.io.type == PROGRAM_CLOSE){
+		}else if(m.io.type == PROGRAM_SEEK || m.io.type == PROGRAM_CLOSE || m.io.type == PROGRAM_REPLACED){
 			status = (m.io.type == PROGRAM_SEEK) ? -ESPIPE : 0;
 			m.io.length = 0;
 		}else if(m.io.type == PROGRAM_READ){
@@ -370,7 +398,7 @@ int program_wait(program *p){
 	struct typed t = { .lock = PTHREAD_MUTEX_INITIALIZER, .program = p };
 	pthread_t watcher;
 	const bool watch = p->process.id != 0 && __libc_try_read(NULL, 0) != -1 && pthread_create(&watcher, NULL, watch_keys, &t) == 0;
-	int status = talk(p->connection, watch ? &t : NULL);
+	int status = talk(p, watch ? &t : NULL);
 	if(watch){
 		pthread_mutex_lock(&t.lock);
 		t.over = true;
