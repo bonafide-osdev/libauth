@@ -6,7 +6,7 @@
 // vfork and the exec functions. There's no fork, but vfork's child only gets ready to run another program (it
 // moves files, or goes to another directory) and then does that, or ends. So it doesn't need to be a process:
 // vfork returns 0 in this one, and exec starts the program with posix_spawn, puts back what the child changed,
-// and returns from vfork again
+// and returns from vfork again. In any other program, exec has another process take this one's place
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -170,7 +170,8 @@ static void pass_on(int signal){
 	}
 }
 
-// The program can't take the place of this one, so this waits for it, and then ends as it did
+// This one has something that the program can't be given (see replace_this), so this waits for it, and then ends as it
+// did
 static __attribute__((noreturn)) void wait_instead(pid_t pid){
 	static const int passed_on[] = { SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2, SIGALRM };
 	int status = 0;
@@ -189,6 +190,11 @@ static __attribute__((noreturn)) void wait_instead(pid_t pid){
 
 static int run(const char *name, bool search, char *const argv[], char *const envp[]){
 	pid_t pid;
+	const int why = in_child() ? -1 : replace_this(name, search, argv, envp);
+	if(why != -1){
+		errno = why;
+		return -1;
+	}
 	const int result = search ? posix_spawnp(&pid, name, NULL, NULL, argv, envp) : posix_spawn(&pid, name, NULL, NULL, argv, envp);
 	if(result != 0){
 		errno = result;

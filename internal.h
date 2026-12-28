@@ -18,5 +18,8 @@ void forget_program(program *p);
 bool find_program(const char *directory, const char *name, char path[FILE_PATH_MAX]);
 // (for vfork) One that waitpid finds, but that never was a process. (-1: there's no memory)
 pid_t add_ended_child(int status);
+// (for exec) Have a program take this one's place. If it returns, it's one of errno's, or -1 if this one can't be
+// replaced (and nothing has changed)
+int replace_this(const char *name, bool search, char *const argv[], char *const envp[]);
 
 #endif
