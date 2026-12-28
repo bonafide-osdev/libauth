@@ -14,6 +14,7 @@
 #include "string.h"
 #include "sys/os.h"
 #include "auth/auth.h"
+#include "extra/children.h"
 #include "extra/file_hooks.h"
 #include "extra/program_io.h"
 #include "extra/stdio_hooks.h"
@@ -219,11 +220,6 @@ bool program_run(const char *name, size_t count, char *const arguments[], u32 us
 	return program_run_on(0, name, count, arguments, user, p);
 }
 
-bool send_signal(const program *p, int signal){
-	program_signal m = { PROGRAM_SIGNAL, sizeof(m) - sizeof(auth_packet), signal };
-	return p->signals.id != 0 && ipc_reply(p->signals, &m, sizeof(m), NULL, 0);
-}
-
 bool program_start(const char *name, u32 user){
 	return program_run(name, 0, NULL, user, NULL);
 }
@@ -256,7 +252,7 @@ static void *watch_keys(void *param){
 		if(got && c == CTRL_C){
 			t->length = 0; // (it was for the program)
 			// (the second time it hasn't got a choice)
-			if(t->stopped++ > 0 || !send_signal(t->program, SIGINT)){
+			if(t->stopped++ > 0 || !__program_signal(t->program, SIGINT)){
 				process_destroy(t->program->process);
 				t->ended = true;
 			}
@@ -384,16 +380,6 @@ static int talk(program *p, struct typed *t){
 	}
 }
 
-void forget_program(program *p){
-	cap_destroy(p->connection);
-	if(p->signals.id != 0){
-		cap_destroy(p->signals);
-	}
-	if(p->process.id != 0){
-		cap_destroy(p->process);
-	}
-}
-
 int program_wait(program *p){
 	struct typed t = { .lock = PTHREAD_MUTEX_INITIALIZER, .program = p };
 	pthread_t watcher;
@@ -410,6 +396,6 @@ int program_wait(program *p){
 			status = (status == PROGRAM_CRASHED) ? PROGRAM_STOPPED : status;
 		}
 	}
-	forget_program(p);
+	__program_forget(p);
 	return status;
 }

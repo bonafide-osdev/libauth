@@ -20,6 +20,7 @@
 #include "stdlib.h"
 #include "sys/os.h"
 #include "extra/child_files.h"
+#include "extra/children.h"
 #include "extra/file_hooks.h"
 
 #include "internal.h"
@@ -128,7 +129,7 @@ static __attribute__((noreturn)) void back_to_parent(pid_t pid){
 // _exit calls this first
 static void child_exit(int status){
 	if(in_child()){
-		const pid_t pid = add_ended_child((status & 0xff) << 8);
+		const pid_t pid = __child_pretend((status & 0xff) << 8);
 		if(pid > 0){ // (or there's no memory, and all that can be done is to end)
 			back_to_parent(pid);
 		}
