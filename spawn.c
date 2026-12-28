@@ -3,149 +3,28 @@
 // is copyright 2006-2007 ScottNZ LTD, ALL RIGHTS RESERVED
 // this code is covered by the BGL (BFOS Global License)
 
-// posix_spawn and waitpid. loader starts the program, and then a thread here does what it asks (reading
-// and writing the files that this program gave it) until it ends
+// posix_spawn. loader starts the program, and then libc does what it asks (reading and writing the files that this
+// program gave it) until it ends, for waitpid: see extra/children.h
 
 #define _GNU_SOURCE // (strchrnul)
 #include <errno.h>
 #include <fcntl.h>
-#include <pthread.h>
-#include <signal.h>
 #include <spawn.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include "stdio.h"
 #include "stdlib.h"
 #include "string.h"
 #include "sys/os.h"
-#include "auth/auth.h"
 #include "extra/child_files.h"
+#include "extra/children.h"
 #include "extra/file_hooks.h"
 #include "extra/program_io.h"
 
 #include "internal.h"
 
 #define PROGRAMS "/bfos/progs:/tools/bin" // where they are if there's no PATH
-#define STACK 0x10000
-
-struct child {
-	struct child *next;
-	program program;
-	child_files *files;
-	bool ended;
-	bool killed; // SIGKILL was sent
-	int status; // (waitpid's)
-};
-
-static struct child *children;
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER; // (for that list, and what's in it)
-static pthread_cond_t ended = PTHREAD_COND_INITIALIZER; // one of them has
-
-// ---- What they ask for ----
-
-// Do one thing for a child, and send the answer. m has room for PROGRAM_IO_MAX of data
-static void serve(struct child *c, program_io *m, size_t size){
-	size_t data = 0;
-	int got = -EINVAL;
-	program_seek s;
-	if(m->type == PROGRAM_REPLACED){
-		got = 0; // (look_after has done it)
-	}else if(m->type == PROGRAM_WRITE && m->length <= size - sizeof(*m)){
-		got = __child_files_write(c->files, m->status, m->data, m->length);
-	}else if(m->type == PROGRAM_READ){
-		got = __child_files_read(c->files, m->status, m->data, (m->length < PROGRAM_IO_MAX) ? m->length : PROGRAM_IO_MAX);
-		data = (got > 0) ? got : 0;
-	}else if(m->type == PROGRAM_SEEK && size == sizeof(*m) + sizeof(s)){
-		memcpy(&s, m->data, sizeof(s));
-		s.at = __child_files_seek(c->files, m->status, s.at, s.whence);
-		got = (s.at < 0) ? (int)s.at : (int)sizeof(s);
-		data = sizeof(s);
-		memcpy(m->data, &s, sizeof(s));
-	}else if(m->type == PROGRAM_CLOSE){
-		got = __child_files_close(c->files, m->status);
-	}
-	m->status = (got < 0) ? got : 0;
-	m->length = (got < 0) ? 0 : got;
-	m->data_length = sizeof(*m) - sizeof(auth_packet) + data;
-	ipc_reply(c->program.connection, m, sizeof(*m) + data, NULL, 0); // (if it's gone, ipc_recv says so)
-}
-
-// Another process has taken its place
-static void replaced(struct child *c, cap_id process){
-	pthread_mutex_lock(&lock);
-	const cap_id old = c->program.process;
-	c->program.process = process;
-	if(c->killed){ // (it was already on its way)
-		process_destroy(process);
-	}
-	pthread_mutex_unlock(&lock);
-	cap_destroy(old);
-}
-
-static void *look_after(void *param){
-	struct child *c = param;
-	union {
-		program_io io;
-		char space[sizeof(program_io) + PROGRAM_IO_MAX];
-	} m;
-	int status = -1; // (it hasn't said)
-	while(status == -1){
-		cap_id from = c->program.connection, with = { 0 };
-		const size_t size = ipc_recv(&from, &m, sizeof(m), &with, 1, true);
-		if(with.id != 0 && size >= sizeof(m.io) && m.io.type == PROGRAM_REPLACED){
-			replaced(c, with);
-		}else if(with.id != 0){
-			cap_destroy(with); // (nothing else has one)
-		}
-		if(size < sizeof(m.io)){
-			break;
-		}
-		if(m.io.type == PROGRAM_ENDED){
-			status = (m.io.length != 0) ? (int)(m.io.length & 0x7f) : (m.io.status & 0xff) << 8;
-		}else{
-			serve(c, &m.io, size);
-		}
-	}
-	__child_files_free(c->files); // (whatever reads the other end of a pipe finds out)
-	c->files = NULL;
-	// Its process's cap says when all of it has gone
-	cap_id process = c->program.process;
-	ipc_recv(&process, &m, sizeof(m), NULL, 0, true);
-	pthread_mutex_lock(&lock);
-	c->status = (status != -1) ? status : c->killed ? SIGKILL : SIGSEGV;
-	c->ended = true;
-	pthread_cond_broadcast(&ended);
-	pthread_mutex_unlock(&lock);
-	__signal_arrived(SIGCHLD);
-	return NULL;
-}
-
-// ---- Signals ----
-
-// pid is one of them, or 0 for them all
-static int kill_child(int pid, int signal){
-	int result = -ESRCH;
-	pthread_mutex_lock(&lock);
-	for(struct child *c = children; c != NULL; c = c->next){
-		if(pid != 0 && (int)c->program.pid != pid){
-			continue;
-		}
-		result = 0;
-		if(c->ended || signal == 0){
-			continue;
-		}
-		if(signal == SIGKILL){
-			c->killed = true;
-			process_destroy(c->program.process);
-		}else{
-			send_signal(&c->program, signal);
-		}
-	}
-	pthread_mutex_unlock(&lock);
-	return result;
-}
 
 // ---- What to change for a program ----
 
@@ -291,43 +170,22 @@ int posix_spawnattr_getsigmask(const posix_spawnattr_t *restrict a, sigset_t *re
 
 // ---- Starting one ----
 
+static int run(const void *with, program *p){
+	return program_run_with(with, p) ? 0 : errno;
+}
+
 // (path is a whole one)
 static int spawn(pid_t *pid, const char *path, const char *directory, child_files *files, char *const argv[], char *const envp[]){
 	char types[FILES_MAX + 1];
-	struct child *c = calloc(1, sizeof(*c));
-	if(c == NULL){
-		return ENOMEM;
-	}
+	int number;
 	program_details d = { .name = path, .arguments = argv, .environment = envp, .files = types, .directory = directory };
 	while(argv[d.count] != NULL){
 		d.count++;
 	}
 	__child_files_ready(files, types);
-	c->files = files;
-	// (nothing can look for it, or be told that it's ended, until it's in the list)
-	pthread_mutex_lock(&lock);
-	int result = program_run_with(&d, &c->program) ? 0 : errno;
-	pthread_t thread;
-	pthread_attr_t attr;
-	pthread_attr_init(&attr);
-	pthread_attr_setstacksize(&attr, STACK);
-	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-	if(result == 0 && pthread_create(&thread, &attr, look_after, c) != 0){
-		process_destroy(c->program.process);
-		forget_program(&c->program);
-		result = EAGAIN;
-	}
-	if(result == 0){
-		__libc_set_kill(kill_child);
-		c->next = children;
-		children = c;
-		if(pid != NULL){
-			*pid = c->program.pid;
-		}
-	}
-	pthread_mutex_unlock(&lock);
-	if(result != 0){
-		free(c);
+	const int result = __child_start(files, run, &d, &number);
+	if(result == 0 && pid != NULL){
+		*pid = number;
 	}
 	return result;
 }
@@ -403,13 +261,7 @@ int posix_spawnp(pid_t *restrict pid, const char *restrict name, const posix_spa
 
 int replace_this(const char *name, bool search, char *const argv[], char *const envp[]){
 	char directory[FILE_PATH_MAX], path[FILE_PATH_MAX];
-	bool any = false; // (they're this process's: they'd end with it)
-	pthread_mutex_lock(&lock);
-	for(const struct child *c = children; c != NULL; c = c->next){
-		any |= !c->ended;
-	}
-	pthread_mutex_unlock(&lock);
-	if(any || !__program_can_be_replaced()){
+	if(!__program_can_be_replaced()){
 		return -1;
 	}
 	getcwd(directory, sizeof(directory));
@@ -427,66 +279,6 @@ int replace_this(const char *name, bool search, char *const argv[], char *const 
 	}
 	__program_replace(p.connection, p.process);
 	process_destroy(p.process); // (it's still waiting)
-	forget_program(&p);
+	__program_forget(&p);
 	return -1;
-}
-
-// ---- Waiting for one ----
-
-#define FIRST_PRETEND 0x40000000 // (loader's start from 1)
-
-pid_t add_ended_child(int status){
-	static int count = 0;
-	struct child *c = calloc(1, sizeof(*c));
-	if(c == NULL){
-		return -1;
-	}
-	c->ended = true;
-	c->status = status;
-	pthread_mutex_lock(&lock);
-	const pid_t pid = FIRST_PRETEND + count++;
-	c->program.pid = pid;
-	c->next = children;
-	children = c;
-	pthread_mutex_unlock(&lock);
-	return pid;
-}
-
-pid_t waitpid(pid_t pid, int *status, int options){
-	pthread_mutex_lock(&lock);
-	while(1){
-		bool any = false;
-		for(struct child **at = &children; *at != NULL; at = &(*at)->next){
-			struct child *c = *at;
-			if(pid > 0 && (pid_t)c->program.pid != pid){
-				continue;
-			}
-			any = true;
-			if(c->ended){
-				*at = c->next;
-				pthread_mutex_unlock(&lock);
-				const pid_t was = c->program.pid;
-				if(status != NULL){
-					*status = c->status;
-				}
-				if(c->program.connection.id != 0){ // (vfork's can be pretend ones)
-					forget_program(&c->program);
-				}
-				free(c);
-				return was;
-			}
-		}
-		if(!any || (options & WNOHANG)){
-			pthread_mutex_unlock(&lock);
-			if(!any){
-				errno = ECHILD;
-			}
-			return any ? 0 : -1;
-		}
-		pthread_cond_wait(&ended, &lock);
-	}
-}
-
-pid_t wait(int *status){
-	return waitpid(-1, status, 0);
 }
