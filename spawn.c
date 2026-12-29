@@ -1,7 +1,7 @@
 //              ---- spawn.c ----
 // this source code (making up part of the library for the AUTH engine)
-// is copyright 2006-2007 ScottNZ LTD, ALL RIGHTS RESERVED
-// this code is covered by the BGL (BFOS Global License)
+// is copyright 2026 Scott Parlane
+// SPDX-License-Identifier: LGPL-3.0-only
 
 // posix_spawn. loader starts the program, and then libc does what it asks (reading and writing the files that this
 // program gave it) until it ends, for waitpid: see extra/children.h

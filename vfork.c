@@ -1,7 +1,7 @@
 //              ---- vfork.c ----
 // this source code (making up part of the library for the AUTH engine)
-// is copyright 2006-2007 ScottNZ LTD, ALL RIGHTS RESERVED
-// this code is covered by the BGL (BFOS Global License)
+// is copyright 2026 Scott Parlane
+// SPDX-License-Identifier: LGPL-3.0-only
 
 // vfork and the exec functions. There's no fork, but vfork's child only gets ready to run another program (it
 // moves files, or goes to another directory) and then does that, or ends. So it doesn't need to be a process:
