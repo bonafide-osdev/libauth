@@ -220,6 +220,15 @@ bool program_run(const char *name, size_t count, char *const arguments[], u32 us
 	return program_run_on(0, name, count, arguments, user, p);
 }
 
+bool program_find(const char *name, char path[PROGRAM_PATH_MAX]){
+	char whole[FILE_PATH_MAX];
+	if(strchr(name, '/') != NULL || !find_program("/", name, whole) || strlen(whole) >= PROGRAM_PATH_MAX){
+		return false;
+	}
+	strcpy(path, whole);
+	return true;
+}
+
 bool program_start(const char *name, u32 user){
 	return program_run(name, 0, NULL, user, NULL);
 }
