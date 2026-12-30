@@ -129,17 +129,27 @@ static bool set_field(char *field, size_t size, const char *text){
 	return true;
 }
 
-bool auth_become_user(const char *name, const char *pass){
+// Returns who they are (0: that isn't their password)
+static u32 ask_user(u32 type, const char *name, const char *pass){
 	union answer a;
 	memset(&a, 0, sizeof(a));
-	a.header.type = AUTH_BECOME_USER;
+	a.header.type = type;
 	a.header.data_length = sizeof(user_auth_t);
 	user_auth_t *aau = (user_auth_t *)a.header.data;
-	bool ok = set_field(aau->name, sizeof(aau->name), name) && set_field(aau->secret, sizeof(aau->secret), pass)
+	const bool ok = set_field(aau->name, sizeof(aau->name), name) && set_field(aau->secret, sizeof(aau->secret), pass)
 		&& ipc_reply(auth_cap, &a, sizeof(a.user), NULL, 0)
-		&& wait_for(AUTH_BECOME_USER, &a, NULL) == sizeof(a.user) && aau->success;
+		&& wait_for(type, &a, NULL) == sizeof(a.user) && aau->success;
+	const u32 user = ok ? aau->uid : 0;
 	memset(&a, 0, sizeof(a)); // (it has their password)
-	return ok;
+	return user;
+}
+
+bool auth_become_user(const char *name, const char *pass){
+	return ask_user(AUTH_BECOME_USER, name, pass) != 0;
+}
+
+u32 auth_check_user(const char *name, const char *pass){
+	return ask_user(AUTH_AUTH_USER, name, pass);
 }
 
 bool auth_get_mount(u32 user, u32 index, auth_get_mount_t *mount){
