@@ -67,6 +67,7 @@ union answer {
 	char user[sizeof(auth_packet) + sizeof(user_auth_t)];
 	char mount[sizeof(auth_packet) + sizeof(auth_get_mount_t)];
 	char client[sizeof(auth_packet) + sizeof(auth_service_cap)];
+	auth_offered offered;
 };
 
 // Wait for auth's answer. The size of it (0: it's gone wrong)
@@ -101,6 +102,22 @@ cap_id auth_get_service(const char *name){
 	}
 	free(ap);
 	return service;
+}
+
+bool auth_offer_service(const char *name){
+	const size_t length = strlen(name);
+	union answer a;
+	auth_packet *ap = malloc(sizeof(auth_packet) + length);
+	if(ap == NULL){
+		return false;
+	}
+	ap->type = AUTH_OFFER_SERVICE;
+	ap->data_length = length;
+	memcpy(ap->data, name, length);
+	const bool ok = ipc_reply(auth_cap, ap, sizeof(auth_packet) + length, NULL, 0)
+		&& wait_for(AUTH_OFFER_SERVICE, &a, NULL) == sizeof(a.offered) && a.offered.ok;
+	free(ap);
+	return ok;
 }
 
 // Copy some text to a field that's ended by a 0. false: it doesn't fit
