@@ -112,6 +112,19 @@ static int ask(const program_details *d, bool connect, bool wait){
 	return ok ? 0 : EIO;
 }
 
+u32 program_restart(const char *name){
+	loader_restart lr = { .type = LOADER_RESTART, .data_length = sizeof(lr) - sizeof(auth_packet) };
+	const cap_id cap = auth_get_service("loader");
+	cap_id from = cap;
+	if(cap.id == CAP_ALL || strlen(name) >= sizeof(lr.name)){
+		return loader_restart_none;
+	}
+	strcpy(lr.name, name);
+	const bool ok = ipc_reply(cap, &lr, sizeof(lr), NULL, 0) && ipc_recv(&from, &lr, sizeof(lr), NULL, 0, true) == sizeof(lr);
+	cap_destroy(cap); // (it's not worth keeping for this)
+	return ok ? lr.answer : loader_restart_none;
+}
+
 bool program_ask(const char *name, u32 user){
 	return ask(&(program_details){ .name = name, .user = user, .environment = environ, .files = "" }, false, false) == 0;
 }
