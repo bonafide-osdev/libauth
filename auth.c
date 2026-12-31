@@ -67,6 +67,7 @@ union answer {
 	char user[sizeof(auth_packet) + sizeof(user_auth_t)];
 	char mount[sizeof(auth_packet) + sizeof(auth_get_mount_t)];
 	char name[sizeof(auth_packet) + sizeof(auth_user_name_t)];
+	char lock[sizeof(auth_packet) + sizeof(auth_lock_time_t)];
 	char client[sizeof(auth_packet) + sizeof(auth_service_cap)];
 	auth_offered offered;
 };
@@ -179,6 +180,31 @@ bool auth_get_user_name(u32 user, char name[32]){
 	}
 	memcpy(name, who.name, sizeof(who.name));
 	return true;
+}
+
+static bool ask_lock_time(auth_lock_time_t *lock){
+	union answer a;
+	memset(&a, 0, sizeof(a));
+	a.header.type = AUTH_LOCK_TIME;
+	a.header.data_length = sizeof(*lock);
+	memcpy(a.header.data, lock, sizeof(*lock));
+	if(!ipc_reply(auth_cap, &a, sizeof(a.lock), NULL, 0) || wait_for(AUTH_LOCK_TIME, &a, NULL) != sizeof(a.lock)){
+		return false;
+	}
+	memcpy(lock, a.header.data, sizeof(*lock));
+	return lock->user != 0;
+}
+
+bool auth_get_lock_time(u32 user, u32 *seconds){
+	auth_lock_time_t lock = { .user = user };
+	const bool ok = ask_lock_time(&lock);
+	*seconds = ok ? lock.seconds : 0;
+	return ok;
+}
+
+bool auth_set_lock_time(u32 seconds){
+	auth_lock_time_t lock = { .seconds = seconds, .set = true };
+	return ask_lock_time(&lock);
 }
 
 bool auth_get_mount(u32 user, u32 index, auth_get_mount_t *mount){
