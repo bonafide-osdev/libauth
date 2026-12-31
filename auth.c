@@ -66,6 +66,7 @@ union answer {
 	auth_packet header;
 	char user[sizeof(auth_packet) + sizeof(user_auth_t)];
 	char mount[sizeof(auth_packet) + sizeof(auth_get_mount_t)];
+	char name[sizeof(auth_packet) + sizeof(auth_user_name_t)];
 	char client[sizeof(auth_packet) + sizeof(auth_service_cap)];
 	auth_offered offered;
 };
@@ -150,6 +151,34 @@ bool auth_become_user(const char *name, const char *pass){
 
 u32 auth_check_user(const char *name, const char *pass){
 	return ask_user(AUTH_AUTH_USER, name, pass);
+}
+
+// Find the rest of one of these
+static bool ask_name(auth_user_name_t *who){
+	union answer a;
+	memset(&a, 0, sizeof(a));
+	a.header.type = AUTH_USER_NAME;
+	a.header.data_length = sizeof(*who);
+	memcpy(a.header.data, who, sizeof(*who));
+	if(!ipc_reply(auth_cap, &a, sizeof(a.name), NULL, 0) || wait_for(AUTH_USER_NAME, &a, NULL) != sizeof(a.name)){
+		return false;
+	}
+	memcpy(who, a.header.data, sizeof(*who));
+	return who->uid != 0;
+}
+
+u32 auth_find_user(const char *name){
+	auth_user_name_t who = { .uid = 0 };
+	return (set_field(who.name, sizeof(who.name), name) && ask_name(&who)) ? who.uid : 0;
+}
+
+bool auth_get_user_name(u32 user, char name[32]){
+	auth_user_name_t who = { .uid = user };
+	if(user == 0 || !ask_name(&who)){
+		return false;
+	}
+	memcpy(name, who.name, sizeof(who.name));
+	return true;
 }
 
 bool auth_get_mount(u32 user, u32 index, auth_get_mount_t *mount){
