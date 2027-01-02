@@ -1,6 +1,6 @@
 //              ---- auth.c ----
 // this source code (making up part of the library for the AUTH engine)
-// is copyright 2006-2007 Scott Parlane
+// is copyright 2006-2007, 2027 Scott Parlane
 // SPDX-License-Identifier: LGPL-3.0-only
 
 #include "stdio.h"
@@ -131,8 +131,8 @@ static bool set_field(char *field, size_t size, const char *text){
 	return true;
 }
 
-// Returns who they are (0: that isn't their password)
-static u32 ask_user(u32 type, const char *name, const char *pass){
+// Returns who they are (0: that isn't their password). wait: how long until there can be another
+static u32 ask_user(u32 type, const char *name, const char *pass, u32 *wait){
 	union answer a;
 	memset(&a, 0, sizeof(a));
 	a.header.type = type;
@@ -142,16 +142,23 @@ static u32 ask_user(u32 type, const char *name, const char *pass){
 		&& ipc_reply(auth_cap, &a, sizeof(a.user), NULL, 0)
 		&& wait_for(type, &a, NULL) == sizeof(a.user) && aau->success;
 	const u32 user = ok ? aau->uid : 0;
+	*wait = aau->wait;
 	memset(&a, 0, sizeof(a)); // (it has their password)
 	return user;
 }
 
 bool auth_become_user(const char *name, const char *pass){
-	return ask_user(AUTH_BECOME_USER, name, pass) != 0;
+	u32 wait;
+	return ask_user(AUTH_BECOME_USER, name, pass, &wait) != 0;
 }
 
 u32 auth_check_user(const char *name, const char *pass){
-	return ask_user(AUTH_AUTH_USER, name, pass);
+	u32 wait;
+	return ask_user(AUTH_AUTH_USER, name, pass, &wait);
+}
+
+u32 auth_try_user(const char *name, const char *pass, u32 *wait){
+	return ask_user(AUTH_AUTH_USER, name, pass, wait);
 }
 
 // Find the rest of one of these
